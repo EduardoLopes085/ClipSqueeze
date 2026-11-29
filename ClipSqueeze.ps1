@@ -1171,7 +1171,7 @@ function Wait-Compressao {
             if ($restante -gt 0 -and $restante -lt [TimeSpan]::MaxValue.TotalSeconds) {
                 $tempoRestante = [TimeSpan]::FromSeconds($restante).ToString('hh\:mm\:ss')
             }
-            elseif ($fracao -ge 1) { $tempoRestante = 'finalizando...' }
+            elseif ($fracao -ge 1) { $tempoRestante = '00:00:00' }
             $linhas = @(Get-LinhasPainelCompressao $parametros $nome $ultimoPercentual $decorrido $tempoRestante $velocidade)
             Update-PainelCompressao $linhas $estadoPainel
         }
