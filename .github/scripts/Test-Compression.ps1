@@ -28,6 +28,27 @@ try {
         }
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $fixture.FullName 'config.json') -Encoding Ascii
     . $scriptPath
+    & {
+        $panel = @{ Acelerador = 'cpu'; Perfil = 'fast'; Container = 'mp4'; LimiteTexto = '40mb'; Resolucao = 'hd' }
+        $lines = @(Get-LinhasPainelCompressao $panel 'video.mp4' 50 '00:00:10' '00:00:10' '2x')
+        $text = $lines -join "`n"
+        if ($text -notmatch '\[#{20}-{20}\] 50%' -or $text -notmatch 'video.mp4' -or
+            $text -notmatch '40mb' -or $text -notmatch 'hevc' -or $text -notmatch 'HD' -or $text -notmatch '2x') {
+            throw 'The progress panel lost its bar or compression details.'
+        }
+        $state = @{ Topo = 0; Largura = 80; Altura = 25; Linhas = @('previous') }
+        $attempts = [pscustomobject]@{ Count = 0 }
+        function Show-PainelCompressao {
+            param($linhas, $estado)
+            $attempts.Count++
+            if ($attempts.Count -eq 1) { throw 'Simulated console resize.' }
+            $estado.Linhas = $linhas
+        }
+        Update-PainelCompressao $lines $state
+        if ($state.Largura -ne 0 -or $state.Linhas.Count -ne 0) { throw 'A failed draw did not invalidate the panel cache.' }
+        Update-PainelCompressao $lines $state
+        if ($attempts.Count -ne 2 -or $state.Linhas.Count -ne $lines.Count) { throw 'The panel did not recover after a resize.' }
+    }
     $loadedConfig = Get-ClipSqueezeConfig $configFile
     if ($loadedConfig.metadata.mode -ne 'preserve' -or $loadedConfig.output.suffix -ne '_custom') {
         throw 'Configuration in a path with brackets was ignored.'

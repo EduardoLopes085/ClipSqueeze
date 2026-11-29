@@ -1041,12 +1041,85 @@ function Read-FfmpegProgress {
     return $valores
 }
 
+function Get-LinhasPainelCompressao {
+    param($parametros, [string]$nome, [double]$percentual, [string]$decorrido, [string]$restante, [string]$velocidade)
+
+    $largura = $ClipSqueezeConfig.ui.progressBarWidth
+    $preenchido = [int][Math]::Floor($largura * ($percentual / 100))
+    $barra = ('#' * $preenchido).PadRight($largura, '-')
+    $limite = if ($parametros.LimiteTexto) { $parametros.LimiteTexto } else { 'livre' }
+    $resolucao = if ($parametros.Resolucao) { $parametros.Resolucao.ToUpperInvariant() } else { 'até 1920x1080 (sem upscale)' }
+    $codec = if ($parametros.Acelerador -eq 'cpu') { 'hevc' } else { $parametros.Codec }
+    @(
+        '============================================='
+        ' Previsão de compressão'
+        '============================================='
+        " Arquivo: $nome"
+        " Tempo decorrido : $decorrido"
+        " Tempo restante  : $restante"
+        " Velocidade      : $velocidade"
+        ''
+        " Progresso: [$barra] $([Math]::Round($percentual, 1))%"
+        ''
+        " Acelerador: $($parametros.Acelerador) | Perfil: $($parametros.Perfil) | Limite: $limite"
+        " Codec: $codec | Container: $($parametros.Container)"
+        " Saída: $resolucao"
+        '============================================================='
+        ''
+    )
+}
+
+function Show-PainelCompressao {
+    param([string[]]$linhas, [hashtable]$estado)
+
+    $largura = [Math]::Max(1, [Console]::WindowWidth - 1)
+    $altura = [Console]::BufferHeight
+    # Leave a final row free so drawing never scrolls the buffer.
+    if ($altura -le $linhas.Count) { return }
+    $topo = [Math]::Max(0, [Math]::Min($estado.Topo, $altura - $linhas.Count - 1))
+    $redesenhar = $estado.Largura -ne $largura -or $estado.Altura -ne $altura -or $estado.Topo -ne $topo
+    for ($indice = 0; $indice -lt $linhas.Count; $indice++) {
+        $linha = $linhas[$indice]
+        $texto = $linha
+        if ($texto.Length -gt $largura) { $texto = $texto.Substring(0, $largura) }
+        if ($redesenhar -or $estado.Linhas.Count -le $indice -or $estado.Linhas[$indice] -cne $texto) {
+            [Console]::SetCursorPosition(0, $topo + $indice)
+            [Console]::Write($texto.PadRight($largura))
+        }
+        $linhas[$indice] = $texto
+    }
+    [Console]::SetCursorPosition(0, $topo + $linhas.Count)
+    $estado.Topo = $topo
+    $estado.Largura = $largura
+    $estado.Altura = $altura
+    $estado.Linhas = $linhas
+}
+
+function Update-PainelCompressao {
+    param([string[]]$linhas, [hashtable]$estado)
+
+    try {
+        if ($null -eq $estado.Topo) {
+            foreach ($linha in $linhas) { [Console]::WriteLine() }
+            $estado.Topo = [Math]::Max(0, [Console]::CursorTop - $linhas.Count)
+        }
+        Show-PainelCompressao $linhas $estado
+    }
+    catch {
+        # A resize can invalidate coordinates mid-draw. Retry on the next tick.
+        $estado.Largura = 0
+        $estado.Linhas = @()
+        Write-Verbose "Redesenho do painel adiado: $($_.Exception.Message)"
+    }
+}
+
 function Wait-Compressao {
     param(
         [Diagnostics.Process]$processo,
         [string]$arquivoProgresso,
         [string]$nome,
-        $metadados
+        $metadados,
+        $parametros
     )
 
     if (-not $arquivoProgresso) {
@@ -1054,14 +1127,15 @@ function Wait-Compressao {
         return
     }
 
-    $atividade = "Comprimindo $nome"
     $cronometro = [Diagnostics.Stopwatch]::StartNew()
     $duracao = $metadados.Duracao
     $totalFrames = $duracao * $metadados.Fps
     $cultura = [Globalization.CultureInfo]::InvariantCulture
-    $largura = $ClipSqueezeConfig.ui.progressBarWidth
     $ultimoPercentual = 0.0
+    $estadoPainel = @{ Topo = $null; Largura = 0; Altura = 0; Linhas = @() }
     try {
+        $linhas = @(Get-LinhasPainelCompressao $parametros $nome 0 '00:00:00' 'calculando...' '--')
+        Update-PainelCompressao $linhas $estadoPainel
         while (-not $processo.WaitForExit(500)) {
             $progresso = Read-FfmpegProgress $arquivoProgresso
             $microssegundos = 0L
@@ -1076,40 +1150,40 @@ function Wait-Compressao {
                 $fracao = $ultimoPercentual / 100
             }
 
+            $fracao = [Math]::Max(0, [Math]::Min(1, $fracao))
             $ultimoPercentual = [Math]::Max($ultimoPercentual, [Math]::Min(99, $fracao * 100))
             $decorrido = $cronometro.Elapsed.ToString('hh\:mm\:ss')
-            $status = "$decorrido decorridos"
             $velocidade = $progresso['speed']
             $velocidadeNumerica = 0.0
             if ($velocidade -match '^([0-9.]+)x$' -and
                 [double]::TryParse($matches[1], [Globalization.NumberStyles]::Float, $cultura, [ref]$velocidadeNumerica)) {
-                $status += " | $velocidade"
+                $velocidade = $progresso['speed']
             }
+            else { $velocidade = '--' }
             $restante = 0.0
             if ($duracao -gt 0 -and $velocidadeNumerica -gt 0) {
-                $restante = $duracao * (1 - ($ultimoPercentual / 100)) / $velocidadeNumerica
+                $restante = $duracao * (1 - $fracao) / $velocidadeNumerica
             }
-            elseif ($ultimoPercentual -gt 0) {
-                $restante = $cronometro.Elapsed.TotalSeconds * (100 / $ultimoPercentual - 1)
+            elseif ($fracao -gt 0) {
+                $restante = $cronometro.Elapsed.TotalSeconds * (1 / $fracao - 1)
             }
+            $tempoRestante = 'calculando...'
             if ($restante -gt 0 -and $restante -lt [TimeSpan]::MaxValue.TotalSeconds) {
-                $status += " | restante $([TimeSpan]::FromSeconds($restante).ToString('hh\:mm\:ss'))"
+                $tempoRestante = [TimeSpan]::FromSeconds($restante).ToString('hh\:mm\:ss')
             }
-
-            if ($duracao -gt 0) {
-                $preenchido = [int][Math]::Floor($largura * ($ultimoPercentual / 100))
-                $barra = ('#' * $preenchido).PadRight($largura, '-')
-                $status = "[$barra] $([Math]::Round($ultimoPercentual, 1))% | $status"
-            }
-            Write-Progress -Activity $atividade -Status $status
+            elseif ($fracao -ge 1) { $tempoRestante = 'finalizando...' }
+            $linhas = @(Get-LinhasPainelCompressao $parametros $nome $ultimoPercentual $decorrido $tempoRestante $velocidade)
+            Update-PainelCompressao $linhas $estadoPainel
         }
+        $percentualFinal = $ultimoPercentual
+        $estadoFinal = 'falhou'
+        if ($processo.ExitCode -eq 0) { $percentualFinal = 100; $estadoFinal = 'concluído' }
+        $linhas = @(Get-LinhasPainelCompressao $parametros $nome $percentualFinal ($cronometro.Elapsed.ToString('hh\:mm\:ss')) $estadoFinal '--')
+        Update-PainelCompressao $linhas $estadoPainel
     }
     catch {
         Write-Verbose "Painel de progresso indisponível: $($_.Exception.Message)"
         $processo.WaitForExit()
-    }
-    finally {
-        Write-Progress -Activity $atividade -Completed -ErrorAction SilentlyContinue
     }
 }
 
@@ -1276,7 +1350,7 @@ function Invoke-CompressaoVideo {
         $proc.Handle | Out-Null
         $tamanhoOriginal = $item.Length
         if (-not $exibirProgresso) { Write-Host "Comprimindo $($item.Name)..." }
-        Wait-Compressao -processo $proc -arquivoProgresso $progressFile -nome $item.Name -metadados $metadados
+        Wait-Compressao -processo $proc -arquivoProgresso $progressFile -nome $item.Name -metadados $metadados -parametros $p
 
         $saidaNome = Split-Path $saida -Leaf
 
