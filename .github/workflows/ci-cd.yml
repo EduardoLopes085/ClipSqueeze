@@ -79,6 +79,8 @@ jobs:
         run: ./.github/scripts/Test-Batch.ps1
       - name: Test video metadata cleaning
         run: ./.github/scripts/Test-Metadata.ps1
+      - name: Test process safety and output protection
+        run: ./.github/scripts/Test-RuntimeSafety.ps1
 
   ci:
     name: CI

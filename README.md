@@ -246,7 +246,7 @@ flowchart TD
     G --> H["Uma única codificação<br/>com esse bitrate-alvo"]
 ```
 
-O comando interpreta `mb` em MB decimais, com 1 MB igual a 1.000.000 de bytes. O tamanho final pode ultrapassar o limite mesmo com a margem, pois depende da variação do encoder e do espaço ocupado pelo contêiner e pelos metadados.
+O comando interpreta `mb` em MB decimais, com 1 MB igual a 1.000.000 de bytes. Se a codificação ultrapassar o limite mesmo com a margem, a operação falha, remove a saída temporária e preserva o destino existente. Não há uma segunda codificação automática.
 
 ---
 
@@ -268,6 +268,8 @@ Com a configuração padrão, o comando gera `gravacao_reuniao_comprimido.mp4` n
 - **Arquivo de saída já existe** → por padrão, o script pede confirmação antes de sobrescrever. A saída temporária precisa passar pela validação do `ffprobe` antes de ser publicada no destino.
 - **Limite de tamanho inviável** → se o limite informado for pequeno demais para a duração do vídeo, o script recusa a compressão em vez de gerar um arquivo inutilizável.
 
+A compressão usa a primeira faixa de vídeo que não seja capa e a primeira faixa de áudio, quando houver. Legendas e faixas de dados não são copiadas. A sondagem tem prazo de 30 segundos e limite de 1 MB de caracteres de JSON. FFmpeg e FFprobe usam uma [lista de protocolos permitidos](https://ffmpeg.org/ffmpeg-protocols.html#Protocol-Options) restrita a `file`, impedindo que uma mídia abra URLs HTTP, TCP ou outros protocolos aninhados.
+
 ---
 
 ## 🐛 Desafios técnicos superados
@@ -276,7 +278,7 @@ Alguns bugs que apareceram durante o desenvolvimento e valem registrar, porque n
 
 - **Parsing sensível a localidade (locale)**: em sistemas configurados em `pt-BR`, `[double]::TryParse("33.003000")` interpreta o ponto como separador de milhar, não decimal — transformando 33 segundos em ~33 milhões. A correção foi forçar `CultureInfo.InvariantCulture` em toda conversão numérica vinda do `ffprobe`/`ffmpeg`.
 - **Falso positivo de erro**: `Start-Process -PassThru` no PowerShell pode retornar `.ExitCode = $null` mesmo após uma execução bem-sucedida, se o handle do processo não for acessado logo após o `Start-Process`. Resolvido acessando `$proc.Handle` explicitamente.
-- **Progresso instável entre builds do FFmpeg**: nem todo build reporta `out_time_ms` de forma consistente. A solução foi calcular o progresso a partir do contador de `frame=` (sempre presente) dividido pelo total de frames esperado (duração × fps), em vez de depender de timestamps.
+- **Progresso instável entre builds do FFmpeg**: o leitor aceita apenas registros completos, usa `out_time_us` com a duração da faixa de vídeo e recorre ao contador de frames quando necessário. O percentual mantém as casas decimais e só chega a 100% quando o FFmpeg encerra com sucesso. O tempo restante usa o avanço observado com suavização.
 - **Metadados de duração incorretos em clipes cortados**: vídeos recortados por ferramentas de gravação (ex: Radeon ReLive) às vezes preservam metadados de duração da gravação original, não do clipe cortado — inflando o denominador do cálculo de progresso silenciosamente.
 
 ---

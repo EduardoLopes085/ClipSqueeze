@@ -246,7 +246,7 @@ flowchart TD
     G --> H["A single encode<br/>at that target bitrate"]
 ```
 
-The command interprets `mb` as decimal megabytes, with 1 MB equal to 1,000,000 bytes. The final file can exceed the limit even with the margin because its size depends on encoder behavior, container overhead, and metadata.
+The command interprets `mb` as decimal megabytes, with 1 MB equal to 1,000,000 bytes. If encoding exceeds the limit despite the safety margin, the operation fails, removes the temporary output, and preserves any existing destination. There is no automatic second encode.
 
 ---
 
@@ -268,6 +268,8 @@ With the default configuration, the command creates `meeting_recording_comprimid
 - **Output file already exists** → by default, the script asks before overwriting. The temporary output must pass `ffprobe` validation before it is published to the destination.
 - **Unfeasible size limit** → if the given limit is too small for the video's duration, the script refuses the compression instead of producing an unusable file.
 
+Compression uses the first video stream that is not cover art and the first audio stream, when present. Subtitles and data streams are not copied. Probing has a 30-second timeout and a limit of 1 MB of JSON characters. FFmpeg and FFprobe use a [protocol whitelist](https://ffmpeg.org/ffmpeg-protocols.html#Protocol-Options) restricted to `file`, preventing media from opening nested HTTP, TCP, or other protocol URLs.
+
 ---
 
 ## 🐛 Technical challenges solved
@@ -276,7 +278,7 @@ A few bugs that came up during development and are worth documenting, because th
 
 - **Locale-sensitive parsing**: on systems set to `pt-BR`, `[double]::TryParse("33.003000")` reads the dot as a thousands separator instead of a decimal point — turning 33 seconds into ~33 million. Fixed by forcing `CultureInfo.InvariantCulture` on every numeric conversion coming from `ffprobe`/`ffmpeg`.
 - **False-positive error**: `Start-Process -PassThru` in PowerShell can return `.ExitCode = $null` even after a successful run, if the process handle isn't accessed right after `Start-Process`. Fixed by explicitly accessing `$proc.Handle`.
-- **Unstable progress across FFmpeg builds**: not every build reports `out_time_ms` consistently. The fix was to calculate progress from the `frame=` counter (always present) divided by the expected total frame count (duration × fps), instead of relying on timestamps.
+- **Unstable progress across FFmpeg builds**: the reader accepts complete records only, uses `out_time_us` with video stream duration, and falls back to frame counts when needed. The percentage retains its decimal precision and reaches 100% only after FFmpeg exits successfully. Remaining time uses smoothed observed progress.
 - **Incorrect duration metadata on trimmed clips**: videos trimmed by recording tools (e.g. Radeon ReLive) sometimes keep the duration metadata from the original recording, not the trimmed clip — silently inflating the denominator in the progress calculation.
 
 ---
