@@ -8,6 +8,7 @@ O workflow do GitHub Actions roda em pull requests para `development` e `main`, 
 - A matriz no Windows valida a sintaxe dos scripts, confere a versão do pacote e testa a compressão em CPU com FFmpeg no Windows PowerShell 5.1 e no PowerShell 7.
 - O teste de instalação usa uma pasta temporária para verificar instalação, reinstalação, atualização, desinstalação e recuperação após falhas. Ele simula rede, WinGet e alterações na política de execução.
 - Os testes geram um vídeo sintético e verificam vídeo HEVC, áudio AAC, resolução e duração dos resultados. Um dos casos também verifica o limite de tamanho em bytes. Para uma alteração em AMF ou NVENC, registre no PR o teste feito em uma máquina com a GPU correspondente.
+- Os testes de segurança verificam bloqueio de URLs HTTP aninhadas, prazo da sondagem com uma entrada bloqueada, proteção do destino quando o limite é excedido e rejeição de redirecionamentos na pasta de logs.
 - Para exigir a CI antes de mesclar, configure o check **CI** como obrigatório nas regras de `main` e `development` no GitHub.
 
 Para reproduzir as verificações no Windows com `ffmpeg` e `ffprobe` no PATH, execute da raiz do repositório. Use uma pasta de saída nova para cada pacote.
@@ -16,7 +17,17 @@ Para reproduzir as verificações no Windows com `ffmpeg` e `ffprobe` no PATH, e
 & ./.github/scripts/New-ReleasePackage.ps1 -OutputDirectory (Join-Path $env:TEMP "ClipSqueeze-package-$([guid]::NewGuid())")
 & ./.github/scripts/Test-InstallationLifecycle.ps1
 & ./.github/scripts/Test-Compression.ps1
+& ./.github/scripts/Test-Batch.ps1
 & ./.github/scripts/Test-Metadata.ps1
+& ./.github/scripts/Test-RuntimeSafety.ps1
+```
+
+Em uma máquina com GPU e driver compatíveis, execute a matriz manual correspondente. Ela cobre H.264, HEVC e AV1 nos quatro perfis, além do limite de tamanho. Um encoder que ultrapasse o limite deve ter sua saída recusada. A CI hospedada não executa esses testes de hardware.
+
+```powershell
+& ./.github/scripts/Test-GpuCompression.ps1 -Accelerator amd
+# Ou, em uma máquina NVIDIA:
+& ./.github/scripts/Test-GpuCompression.ps1 -Accelerator nvidia
 ```
 
 ## Comentário de revisão no pull request

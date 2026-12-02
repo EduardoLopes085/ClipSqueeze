@@ -37,6 +37,7 @@ Isso é tudo que você precisa saber pra usar.
 - [Instalação](#-instalação)
 - [Atualização e desinstalação](#atualização-e-desinstalação)
 - [Uso](#-uso)
+- [Processamento em lote](#processamento-em-lote)
 - [Configuração](#configuração)
 - [Perfis de compressão](#️-perfis-de-compressão)
 - [Limite de tamanho](#-limite-de-tamanho)
@@ -147,6 +148,8 @@ comprimir <acelerador> <arquivo> [perfil] [limite] [-codec <codec>] [-container 
 | `-resolution` | ❌ | `hd`, `fhd`, `qhd`, `4k` | Escala padrão do acelerador |
 | `-Metadata` | ❌ | `clean` ou `preserve` | `clean` |
 | `-Force` | ❌ | Autoriza sobrescrita e recompressão sem perguntas | Desativado |
+| `-StopOnError` | ❌ | Interrompe a fila na primeira falha | Desativado |
+| `-PassThru` | ❌ | Retorna um objeto com o resultado de cada arquivo | Desativado |
 
 Cada preset de resolução define o lado maior em pixels, em vídeos horizontais e verticais. Os padrões são 1280 para `hd`, 1920 para `fhd`, 2560 para `qhd` e 3840 para `4k`. Um preset explícito pode ampliar a imagem e as dimensões são ajustadas para valores pares.
 
@@ -174,6 +177,21 @@ Repare que você não precisa digitar a extensão do arquivo — se `gravacao_re
 Para usar `-Force` em automação, informe o acelerador e o arquivo e deixe `ffmpeg` e `ffprobe` disponíveis no `PATH`. A saída continua passando pelas verificações de caminho e integridade antes de substituir um arquivo existente.
 
 Falhas em `-Force` geram exceções. Use `try/catch` para tratá-las em scripts. Uma exceção sem tratamento em `powershell.exe -File` ou `pwsh -File` encerra o processo com código de falha.
+
+## Processamento em lote
+
+Informe um wildcard ou uma lista de caminhos para processar vídeos em fila sequencial.
+
+```powershell
+comprimir cpu ".\gravacoes\*.mp4" balanced 40mb -Force
+comprimir nvidia @("reuniao.mp4", "apresentacao.mkv") -resolution hd -PassThru
+```
+
+A lista é resolvida antes da compressão, ordenada por caminho e deduplicada. Wildcards consideram as extensões de vídeo suportadas e excluem arquivos com o sufixo de saída configurado. Um caminho literal existente tem prioridade sobre a interpretação de wildcard. A busca fica no diretório indicado.
+
+Se um padrão ficar sem correspondências ou dois arquivos gerarem destinos conflitantes, a operação é interrompida antes da compressão. O limite de tamanho é aplicado a cada vídeo. Durante a execução, uma falha permite continuar a fila, e `-StopOnError` interrompe no primeiro erro. Cancelar uma confirmação marca o item como ignorado.
+
+`-PassThru` retorna `Entrada`, `Saida`, `Status`, `Tempo` e `Erro` por item processado. Os status são `Concluido`, `Ignorado` e `Falhou`. Uma fila com falhas gera um erro ao final, ou uma exceção com `-Force` ou `-StopOnError`. Em automação, capture os resultados à medida que chegam pelo pipeline. A fila permanece em memória durante a execução.
 
 ## Configuração
 
@@ -228,7 +246,7 @@ flowchart TD
     G --> H["Uma única codificação<br/>com esse bitrate-alvo"]
 ```
 
-O comando interpreta `mb` em MB decimais, com 1 MB igual a 1.000.000 de bytes. O tamanho final pode ultrapassar o limite mesmo com a margem, pois depende da variação do encoder e do espaço ocupado pelo contêiner e pelos metadados.
+O comando interpreta `mb` em MB decimais, com 1 MB igual a 1.000.000 de bytes. Se a codificação ultrapassar o limite mesmo com a margem, a operação falha, remove a saída temporária e preserva o destino existente. Não há uma segunda codificação automática.
 
 ---
 
@@ -250,6 +268,8 @@ Com a configuração padrão, o comando gera `gravacao_reuniao_comprimido.mp4` n
 - **Arquivo de saída já existe** → por padrão, o script pede confirmação antes de sobrescrever. A saída temporária precisa passar pela validação do `ffprobe` antes de ser publicada no destino.
 - **Limite de tamanho inviável** → se o limite informado for pequeno demais para a duração do vídeo, o script recusa a compressão em vez de gerar um arquivo inutilizável.
 
+A compressão usa a primeira faixa de vídeo que não seja capa e a primeira faixa de áudio, quando houver. Legendas e faixas de dados não são copiadas. A sondagem tem prazo de 30 segundos e limite de 1 MB de caracteres de JSON. FFmpeg e FFprobe usam uma [lista de protocolos permitidos](https://ffmpeg.org/ffmpeg-protocols.html#Protocol-Options) restrita a `file`, impedindo que uma mídia abra URLs HTTP, TCP ou outros protocolos aninhados.
+
 ---
 
 ## 🐛 Desafios técnicos superados
@@ -258,7 +278,7 @@ Alguns bugs que apareceram durante o desenvolvimento e valem registrar, porque n
 
 - **Parsing sensível a localidade (locale)**: em sistemas configurados em `pt-BR`, `[double]::TryParse("33.003000")` interpreta o ponto como separador de milhar, não decimal — transformando 33 segundos em ~33 milhões. A correção foi forçar `CultureInfo.InvariantCulture` em toda conversão numérica vinda do `ffprobe`/`ffmpeg`.
 - **Falso positivo de erro**: `Start-Process -PassThru` no PowerShell pode retornar `.ExitCode = $null` mesmo após uma execução bem-sucedida, se o handle do processo não for acessado logo após o `Start-Process`. Resolvido acessando `$proc.Handle` explicitamente.
-- **Progresso instável entre builds do FFmpeg**: nem todo build reporta `out_time_ms` de forma consistente. A solução foi calcular o progresso a partir do contador de `frame=` (sempre presente) dividido pelo total de frames esperado (duração × fps), em vez de depender de timestamps.
+- **Progresso instável entre builds do FFmpeg**: o leitor aceita apenas registros completos, usa `out_time_us` com a duração da faixa de vídeo e recorre ao contador de frames quando necessário. O percentual mantém as casas decimais e só chega a 100% quando o FFmpeg encerra com sucesso. O tempo restante usa o avanço observado com suavização.
 - **Metadados de duração incorretos em clipes cortados**: vídeos recortados por ferramentas de gravação (ex: Radeon ReLive) às vezes preservam metadados de duração da gravação original, não do clipe cortado — inflando o denominador do cálculo de progresso silenciosamente.
 
 ---
@@ -285,7 +305,7 @@ Alguns bugs que apareceram durante o desenvolvimento e valem registrar, porque n
 - [ ] Publicar como módulo PowerShell (`.psd1`) na PowerShell Gallery
 - [x] Flag `-Force` para compressão não interativa
 - [ ] Compressão de um trecho específico do vídeo (corte por tempo inicial/final)
-- [ ] Suporte a lote — processar vários arquivos via wildcard em fila sequencial
+- [x] Suporte a lote com wildcards e fila sequencial
 
 ---
 

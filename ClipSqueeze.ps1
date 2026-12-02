@@ -463,11 +463,24 @@ function Resolve-ArquivoVideo {
 }
 
 
+$script:CacheEncoders = $null
+
 function Test-EncoderDisponivel {
     param([string]$nome)
     try {
-        $linhas = ffmpeg -hide_banner -encoders 2>$null
-        return ($linhas | Select-String -SimpleMatch $nome) -ne $null
+        $executavel = Get-Command ffmpeg -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $arquivo = Get-Item -LiteralPath $executavel.Path -ErrorAction Stop
+        $chave = '{0}|{1}|{2}' -f $arquivo.FullName, $arquivo.Length, $arquivo.LastWriteTimeUtc.Ticks
+        if (-not $script:CacheEncoders -or $script:CacheEncoders.Chave -cne $chave) {
+            $linhas = & $executavel.Path -hide_banner -encoders 2>$null
+            if ($LASTEXITCODE -ne 0) { return $false }
+            $encoders = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach ($linha in $linhas) {
+                if ($linha -cmatch '^\s*[VAS][A-Z.]{5}\s+(\S+)\s') { $null = $encoders.Add($matches[1]) }
+            }
+            $script:CacheEncoders = @{ Chave = $chave; Nomes = $encoders }
+        }
+        return $script:CacheEncoders.Nomes.Contains($nome)
     }
     catch {
         return $false
@@ -496,6 +509,25 @@ function Get-DicaErroConhecido {
         if ($log -match $padrao.Regex) { return $padrao.Dica }
     }
     return $null
+}
+
+function Read-ClipSqueezeLogTail {
+    param([string]$Path)
+
+    $arquivo = $null
+    $leitor = $null
+    try {
+        $arquivo = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+        $null = $arquivo.Seek([Math]::Max(0L, $arquivo.Length - 65536), [IO.SeekOrigin]::Begin)
+        $leitor = [IO.StreamReader]::new($arquivo)
+        $leitor.ReadToEnd()
+    }
+    catch [IO.IOException] { return '' }
+    catch [UnauthorizedAccessException] { return '' }
+    finally {
+        if ($leitor) { $leitor.Dispose() }
+        if ($arquivo) { $arquivo.Dispose() }
+    }
 }
 
 function Resolve-ParametrosComprimir {
@@ -586,12 +618,10 @@ function Resolve-ParametrosComprimir {
         $limiteBytes = [long][Math]::Floor($valorMb * 1000000)
     }
 
-    if ($aceleradoresGpu -contains $aceleradorNormalizado) {
-        $encoderGpu = $CodecEncoder[$aceleradorNormalizado][$codecNormalizado]
-        if (-not (Test-EncoderDisponivel -nome $encoderGpu)) {
-            Write-Host "Encoder $encoderGpu não disponível neste ffmpeg/sistema. Tente outro -codec, outro acelerador, ou verifique sua instalação/driver." -ForegroundColor Red
-            return $null
-        }
+    $encoder = if ($aceleradorNormalizado -eq 'cpu') { 'libx265' } else { $CodecEncoder[$aceleradorNormalizado][$codecNormalizado] }
+    if (-not (Test-EncoderDisponivel -nome $encoder)) {
+        Write-Host "Encoder $encoder não disponível neste ffmpeg/sistema. Tente outro -codec, outro acelerador, ou verifique sua instalação/driver." -ForegroundColor Red
+        return $null
     }
 
     return [PSCustomObject]@{
@@ -607,14 +637,15 @@ function Resolve-ParametrosComprimir {
 }
 
 function Invoke-FfprobeJson {
-    param([string[]]$argumentos)
+    param([string[]]$argumentos, [ValidateRange(100, 300000)][int]$TimeoutMilliseconds = 30000)
 
     $processo = $null
     try {
         $ffprobe = Get-Command ffprobe -CommandType Application -ErrorAction Stop | Select-Object -First 1
         $inicio = [Diagnostics.ProcessStartInfo]::new()
         $inicio.FileName = $ffprobe.Path
-        $inicio.Arguments = ConvertTo-WindowsArgumentLine $argumentos
+        # Media files must not open nested HTTP/TCP/concat URLs while probing.
+        $inicio.Arguments = ConvertTo-WindowsArgumentLine (@('-protocol_whitelist', 'file') + $argumentos)
         $inicio.UseShellExecute = $false
         $inicio.CreateNoWindow = $true
         $inicio.RedirectStandardOutput = $true
@@ -625,11 +656,18 @@ function Invoke-FfprobeJson {
         $erros = $processo.StandardError.BaseStream.CopyToAsync([IO.Stream]::Null)
         $saida = [Text.StringBuilder]::new()
         $buffer = [char[]]::new(4096)
-        while (($lidos = $processo.StandardOutput.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $cronometro = [Diagnostics.Stopwatch]::StartNew()
+        while ($true) {
+            $leitura = $processo.StandardOutput.ReadAsync($buffer, 0, $buffer.Length)
+            $restante = $TimeoutMilliseconds - [int]$cronometro.ElapsedMilliseconds
+            if ($restante -le 0 -or -not $leitura.Wait($restante)) { return $null }
+            $lidos = $leitura.GetAwaiter().GetResult()
+            if ($lidos -eq 0) { break }
             if ($saida.Length + $lidos -gt 1MB) { return $null }
             $null = $saida.Append($buffer, 0, $lidos)
         }
-        $processo.WaitForExit()
+        $restante = $TimeoutMilliseconds - [int]$cronometro.ElapsedMilliseconds
+        if ($restante -le 0 -or -not $processo.WaitForExit($restante)) { return $null }
         $null = $erros.GetAwaiter().GetResult()
         if ($processo.ExitCode -ne 0) { return $null }
         ConvertFrom-Json -InputObject ($saida.ToString()) -ErrorAction Stop
@@ -657,7 +695,7 @@ function Get-MetadadosVideo {
     )
 
     $argumentos = @('-v', 'error')
-    $campos = 'format=duration:stream=codec_type,duration,avg_frame_rate,r_frame_rate'
+    $campos = 'format=duration:stream=codec_type,duration,nb_frames,avg_frame_rate,r_frame_rate'
     if ($tags -eq 'nenhuma') {
         $argumentos += @('-select_streams', 'V:0')
     }
@@ -693,6 +731,13 @@ function Get-MetadadosVideo {
             $duracao -gt 0 -and $duracao -lt [TimeSpan]::MaxValue.TotalSeconds) { break }
         $duracao = 0.0
     }
+    # Keep container duration for size budgeting, but track the video for progress.
+    $duracaoVideo = $duracao
+    $duracaoSondada = 0.0
+    if ($duracaoStream -and [double]::TryParse($duracaoStream.Value, $estilo, $cultura, [ref]$duracaoSondada) -and
+        $duracaoSondada -gt 0 -and $duracaoSondada -lt [TimeSpan]::MaxValue.TotalSeconds) {
+        $duracaoVideo = $duracaoSondada
+    }
     foreach ($chave in @('avg_frame_rate', 'r_frame_rate')) {
         $taxa = $video.PSObject.Properties[$chave]
         if ($taxa -and $taxa.Value -match '^([0-9]+)/([1-9][0-9]*)$') {
@@ -701,7 +746,10 @@ function Get-MetadadosVideo {
         }
     }
 
-    [PSCustomObject]@{ Duracao = $duracao; Fps = $fps; Sondagem = $dados }
+    $numeroFrames = 0L
+    $campoFrames = $video.PSObject.Properties['nb_frames']
+    if ($campoFrames) { $null = [long]::TryParse($campoFrames.Value, [ref]$numeroFrames) }
+    [PSCustomObject]@{ Duracao = $duracao; DuracaoVideo = $duracaoVideo; Fps = $fps; NumeroFrames = $numeroFrames; Sondagem = $dados }
 }
 
 function Get-PropriedadesTags {
@@ -721,7 +769,7 @@ function Get-ArgumentosLimpezaMetadados {
     # Explicit global scope is required. Unscoped -map_metadata -1 also disables
     # stream metadata copying in FFmpeg. Keep the selected tracks' language tags.
     $argumentos = [Collections.Generic.List[string]]::new()
-    $argumentos.AddRange([string[]]@('-hide_banner', '-loglevel', 'error', '-map_metadata:g', '-1', '-map_metadata:c:0', '-1'))
+    $argumentos.AddRange([string[]]@('-map_metadata:g', '-1', '-map_metadata:c:0', '-1'))
     if ($container -in @('mp4', 'mov')) {
         $argumentos.AddRange([string[]]@('-write_tmcd', '0'))
     }
@@ -979,7 +1027,9 @@ function Build-FfmpegArgs {
     $argsSaida = @('-c:a', $ClipSqueezeConfig.audio.codec, '-b:a', "${audioKbps}k", '-y', '-nostats')
     if ($progressFile) { $argsSaida += @('-progress', $progressFile) }
 
-    @('-nostdin', '-i', $entrada, '-vf', (Get-FiltroEscalaVideo $parametros.Resolucao), '-c:v', $encoder) +
+    @('-nostdin', '-hide_banner', '-loglevel', 'error', '-protocol_whitelist', 'file', '-i', $entrada,
+        '-map', '0:V:0', '-map', '0:a:0?', '-sn', '-dn',
+        '-vf', (Get-FiltroEscalaVideo $parametros.Resolucao), '-c:v', $encoder) +
         $argsEncoder + $argsQualidade + $argsSaida + $argsMetadados + @($saida)
 }
 
@@ -1021,13 +1071,15 @@ function Read-FfmpegProgress {
     $valores = @{}
     try {
         $arquivo = [IO.File]::Open($caminho, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-        # Read only the latest progress records. The file grows during encoding.
-        $inicioCauda = [Math]::Max(0, $arquivo.Length - 4096)
+        # A record is committed only by progress=continue/end. Ignore a partial write.
+        $inicioCauda = [Math]::Max(0, $arquivo.Length - 16384)
         $null = $arquivo.Seek($inicioCauda, [IO.SeekOrigin]::Begin)
         $leitor = [IO.StreamReader]::new($arquivo)
         if ($inicioCauda -gt 0) { $null = $leitor.ReadLine() }
         $conteudo = $leitor.ReadToEnd()
-        foreach ($linha in [regex]::Matches($conteudo, '(?m)^(frame|out_time_us|speed)=([^\r\n]*)\r?\n')) {
+        $registros = [regex]::Matches($conteudo, '(?ms)^frame=[^\r\n]*\r?\n.*?^progress=(?:continue|end)\r?\n')
+        if ($registros.Count -eq 0) { return $valores }
+        foreach ($linha in [regex]::Matches($registros[$registros.Count - 1].Value, '(?m)^(frame|out_time_us|speed|progress)=([^\r\n]*)\r?\n')) {
             $valores[$linha.Groups[1].Value] = $linha.Groups[2].Value.Trim()
         }
     }
@@ -1041,12 +1093,128 @@ function Read-FfmpegProgress {
     return $valores
 }
 
+function Get-EstadoProgresso {
+    param([hashtable]$progresso, $metadados, [double]$decorrido, [hashtable]$estado)
+
+    $frames = 0L
+    $microssegundos = 0L
+    $fracao = $estado.Fracao
+    $duracao = $metadados.Duracao
+    $duracaoVideo = $metadados.PSObject.Properties['DuracaoVideo']
+    if ($duracaoVideo -and $duracaoVideo.Value -gt 0) { $duracao = $duracaoVideo.Value }
+    $numeroFrames = $metadados.PSObject.Properties['NumeroFrames']
+    if ($duracao -gt 0 -and [long]::TryParse($progresso['out_time_us'], [ref]$microssegundos) -and $microssegundos -ge 0) {
+        $fracao = $microssegundos / (1000000.0 * $duracao)
+    }
+    elseif ($numeroFrames -and $numeroFrames.Value -gt 0 -and [long]::TryParse($progresso['frame'], [ref]$frames)) {
+        $fracao = $frames / [double]$numeroFrames.Value
+    }
+    elseif ($duracao -gt 0 -and $metadados.Fps -gt 0 -and [long]::TryParse($progresso['frame'], [ref]$frames)) {
+        $fracao = $frames / ($duracao * $metadados.Fps)
+    }
+    $fracao = [Math]::Max([double]$estado.Fracao, [Math]::Min(1.0, [Math]::Max(0.0, $fracao)))
+    $intervalo = $decorrido - $estado.AmostraTempo
+    if ($intervalo -ge 2 -and $fracao -gt $estado.AmostraFracao) {
+        $taxa = ($fracao - $estado.AmostraFracao) / $intervalo
+        $estado.Taxa = if ($estado.Taxa -gt 0) { 0.3 * $taxa + 0.7 * $estado.Taxa } else { $taxa }
+        $estado.AmostraTempo = $decorrido
+        $estado.AmostraFracao = $fracao
+    }
+    $estado.Fracao = $fracao
+    $restante = 'calculando...'
+    if ($fracao -ge 1) { $restante = '00:00:00' }
+    elseif ($estado.Taxa -gt 0) {
+        $segundos = (1 - $fracao) / $estado.Taxa
+        if ($segundos -lt [TimeSpan]::MaxValue.TotalSeconds) {
+            $tempo = [TimeSpan]::FromSeconds([Math]::Ceiling($segundos))
+            $restante = '{0:00}:{1:00}:{2:00}' -f [Math]::Floor($tempo.TotalHours), $tempo.Minutes, $tempo.Seconds
+        }
+    }
+    $velocidade = '--'
+    if ($progresso['speed'] -match '\A[0-9]+(?:\.[0-9]+)?x\z') { $velocidade = $progresso['speed'] }
+    [PSCustomObject]@{ Percentual = [Math]::Min(99.9, $fracao * 100); Restante = $restante; Velocidade = $velocidade }
+}
+
+function Get-LinhasPainelCompressao {
+    param($parametros, [string]$nome, [double]$percentual, [string]$decorrido, [string]$restante, [string]$velocidade)
+
+    $largura = $ClipSqueezeConfig.ui.progressBarWidth
+    $preenchido = [int][Math]::Floor($largura * ($percentual / 100))
+    $barra = ('#' * $preenchido).PadRight($largura, '-')
+    $limite = if ($parametros.LimiteTexto) { $parametros.LimiteTexto } else { 'livre' }
+    $resolucao = if ($parametros.Resolucao) { $parametros.Resolucao.ToUpperInvariant() } else { 'até 1920x1080 (sem upscale)' }
+    $codec = if ($parametros.Acelerador -eq 'cpu') { 'hevc' } else { $parametros.Codec }
+    @(
+        '============================================='
+        ' Previsão de compressão'
+        '============================================='
+        " Arquivo: $nome"
+        " Tempo decorrido : $decorrido"
+        " Tempo restante  : $restante"
+        " Velocidade      : $velocidade"
+        ''
+        " Progresso: [$barra] $([Math]::Round($percentual, 1))%"
+        ''
+        " Acelerador: $($parametros.Acelerador) | Perfil: $($parametros.Perfil) | Limite: $limite"
+        " Codec: $codec | Container: $($parametros.Container)"
+        " Saída: $resolucao"
+        '============================================================='
+        ''
+    )
+}
+
+function Show-PainelCompressao {
+    param([string[]]$linhas, [hashtable]$estado)
+
+    $largura = [Math]::Max(1, [Console]::WindowWidth - 1)
+    $altura = [Console]::BufferHeight
+    # Leave a final row free so drawing never scrolls the buffer.
+    if ($altura -le $linhas.Count) { return }
+    $topo = [Math]::Max(0, [Math]::Min($estado.Topo, $altura - $linhas.Count - 1))
+    $redesenhar = $estado.Largura -ne $largura -or $estado.Altura -ne $altura -or $estado.Topo -ne $topo
+    $linhasExibidas = @()
+    for ($indice = 0; $indice -lt $linhas.Count; $indice++) {
+        $linha = $linhas[$indice]
+        $texto = $linha
+        if ($texto.Length -gt $largura) { $texto = $texto.Substring(0, $largura) }
+        if ($redesenhar -or $estado.Linhas.Count -le $indice -or $estado.Linhas[$indice] -cne $texto) {
+            [Console]::SetCursorPosition(0, $topo + $indice)
+            [Console]::Write($texto.PadRight($largura))
+        }
+        $linhasExibidas += $texto
+    }
+    [Console]::SetCursorPosition(0, $topo + $linhas.Count)
+    $estado.Topo = $topo
+    $estado.Largura = $largura
+    $estado.Altura = $altura
+    $estado.Linhas = $linhasExibidas
+}
+
+function Update-PainelCompressao {
+    param([string[]]$linhas, [hashtable]$estado)
+
+    try {
+        if ($null -eq $estado.Topo) {
+            foreach ($linha in $linhas) { [Console]::WriteLine() }
+            $estado.Topo = [Math]::Max(0, [Console]::CursorTop - $linhas.Count)
+        }
+        Show-PainelCompressao $linhas $estado
+    }
+    catch {
+        # A resize can invalidate coordinates mid-draw. Retry on the next tick.
+        $estado.Largura = 0
+        $estado.Linhas = @()
+        Write-Verbose "Redesenho do painel adiado: $($_.Exception.Message)"
+    }
+}
+
 function Wait-Compressao {
     param(
         [Diagnostics.Process]$processo,
         [string]$arquivoProgresso,
         [string]$nome,
-        $metadados
+        $metadados,
+        $parametros
     )
 
     if (-not $arquivoProgresso) {
@@ -1054,62 +1222,33 @@ function Wait-Compressao {
         return
     }
 
-    $atividade = "Comprimindo $nome"
     $cronometro = [Diagnostics.Stopwatch]::StartNew()
-    $duracao = $metadados.Duracao
-    $totalFrames = $duracao * $metadados.Fps
-    $cultura = [Globalization.CultureInfo]::InvariantCulture
-    $largura = $ClipSqueezeConfig.ui.progressBarWidth
+    $estadoProgresso = @{ Fracao = 0.0; Taxa = 0.0; AmostraTempo = 0.0; AmostraFracao = 0.0 }
     $ultimoPercentual = 0.0
+    $estadoPainel = @{ Topo = $null; Largura = 0; Altura = 0; Linhas = @() }
     try {
+        $linhas = @(Get-LinhasPainelCompressao $parametros $nome 0 '00:00:00' 'calculando...' '--')
+        Update-PainelCompressao $linhas $estadoPainel
         while (-not $processo.WaitForExit(500)) {
             $progresso = Read-FfmpegProgress $arquivoProgresso
-            $microssegundos = 0L
-            $frames = 0L
-            if ($duracao -gt 0 -and [long]::TryParse($progresso['out_time_us'], [ref]$microssegundos) -and $microssegundos -gt 0) {
-                $fracao = ($microssegundos / 1000000.0) / $duracao
-            }
-            elseif ($totalFrames -gt 0 -and [long]::TryParse($progresso['frame'], [ref]$frames)) {
-                $fracao = $frames / $totalFrames
-            }
-            else {
-                $fracao = $ultimoPercentual / 100
-            }
-
-            $ultimoPercentual = [Math]::Max($ultimoPercentual, [Math]::Min(99, $fracao * 100))
-            $decorrido = $cronometro.Elapsed.ToString('hh\:mm\:ss')
-            $status = "$decorrido decorridos"
-            $velocidade = $progresso['speed']
-            $velocidadeNumerica = 0.0
-            if ($velocidade -match '^([0-9.]+)x$' -and
-                [double]::TryParse($matches[1], [Globalization.NumberStyles]::Float, $cultura, [ref]$velocidadeNumerica)) {
-                $status += " | $velocidade"
-            }
-            $restante = 0.0
-            if ($duracao -gt 0 -and $velocidadeNumerica -gt 0) {
-                $restante = $duracao * (1 - ($ultimoPercentual / 100)) / $velocidadeNumerica
-            }
-            elseif ($ultimoPercentual -gt 0) {
-                $restante = $cronometro.Elapsed.TotalSeconds * (100 / $ultimoPercentual - 1)
-            }
-            if ($restante -gt 0 -and $restante -lt [TimeSpan]::MaxValue.TotalSeconds) {
-                $status += " | restante $([TimeSpan]::FromSeconds($restante).ToString('hh\:mm\:ss'))"
-            }
-
-            if ($duracao -gt 0) {
-                $preenchido = [int][Math]::Floor($largura * ($ultimoPercentual / 100))
-                $barra = ('#' * $preenchido).PadRight($largura, '-')
-                $status = "[$barra] $([Math]::Round($ultimoPercentual, 1))% | $status"
-            }
-            Write-Progress -Activity $atividade -Status $status
+            $leitura = Get-EstadoProgresso $progresso $metadados $cronometro.Elapsed.TotalSeconds $estadoProgresso
+            $ultimoPercentual = $leitura.Percentual
+            $tempo = $cronometro.Elapsed
+            $decorrido = '{0:00}:{1:00}:{2:00}' -f [Math]::Floor($tempo.TotalHours), $tempo.Minutes, $tempo.Seconds
+            $linhas = @(Get-LinhasPainelCompressao $parametros $nome $ultimoPercentual $decorrido $leitura.Restante $leitura.Velocidade)
+            Update-PainelCompressao $linhas $estadoPainel
         }
+        $percentualFinal = $ultimoPercentual
+        $estadoFinal = 'falhou'
+        if ($processo.ExitCode -eq 0) { $percentualFinal = 100; $estadoFinal = 'concluído' }
+        $tempo = $cronometro.Elapsed
+        $decorrido = '{0:00}:{1:00}:{2:00}' -f [Math]::Floor($tempo.TotalHours), $tempo.Minutes, $tempo.Seconds
+        $linhas = @(Get-LinhasPainelCompressao $parametros $nome $percentualFinal $decorrido $estadoFinal '--')
+        Update-PainelCompressao $linhas $estadoPainel
     }
     catch {
         Write-Verbose "Painel de progresso indisponível: $($_.Exception.Message)"
         $processo.WaitForExit()
-    }
-    finally {
-        Write-Progress -Activity $atividade -Completed -ErrorAction SilentlyContinue
     }
 }
 
@@ -1166,7 +1305,8 @@ function Resolve-DestinoCompressao {
     param(
         [IO.FileInfo]$item,
         [string]$container,
-        [switch]$AutorizarSobrescrita
+        [switch]$AutorizarSobrescrita,
+        [switch]$Planejar
     )
 
     $pasta = $item.DirectoryName
@@ -1181,7 +1321,7 @@ function Resolve-DestinoCompressao {
     $pastaSaida = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pastaSaida, [ref]$provedor, [ref]$unidade)
     if ($provedor.Name -ne 'FileSystem') { throw 'A saída precisa estar no sistema de arquivos.' }
     Assert-ClipSqueezeOutputDirectory $pastaSaida
-    if (-not [IO.Directory]::Exists($pastaSaida)) {
+    if (-not $Planejar -and -not [IO.Directory]::Exists($pastaSaida)) {
         [void][IO.Directory]::CreateDirectory($pastaSaida)
         Assert-ClipSqueezeOutputDirectory $pastaSaida
     }
@@ -1192,6 +1332,9 @@ function Resolve-DestinoCompressao {
     }
     $arquivoExistente = Get-ClipSqueezeOutputFile $saida
     $sobrescrever = $AutorizarSobrescrita -or $config.overwrite
+    if ($Planejar) {
+        return [PSCustomObject]@{ Caminho = $saida; Pasta = $pastaSaida; Sobrescrever = $sobrescrever }
+    }
     if ($arquivoExistente -and -not $sobrescrever) {
         Write-Host "Já existe um arquivo comprimido: $saida" -ForegroundColor Yellow
         if ((Read-Host 'Sobrescrever? (s/n)') -ne 's') {
@@ -1204,47 +1347,8 @@ function Resolve-DestinoCompressao {
     [PSCustomObject]@{ Caminho = $saida; Pasta = $pastaSaida; Sobrescrever = $sobrescrever }
 }
 
-function Compress-Video {
-    [CmdletBinding(DefaultParameterSetName = 'Interativo')]
-    param(
-        [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Interativo')]
-        [Parameter(Position = 0, ParameterSetName = 'Automatico')]
-        [string]$acelerador,
-        [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'Interativo')]
-        [Parameter(Position = 1, ParameterSetName = 'Automatico')]
-        [string]$arquivo,
-        [Parameter(Position = 2)]
-        [string]$perfil,
-        [Parameter(Position = 3)]
-        [string]$limite,
-        [string]$container,
-        [string]$codec,
-        [string]$resolution,
-        [ValidateSet('clean', 'preserve')][string]$Metadata,
-        [Parameter(Mandatory = $true, ParameterSetName = 'Automatico')]
-        [switch]$Force
-    )
-
-    # Validate required arguments in automatic mode without triggering Binder prompts.
-    if ([string]::IsNullOrWhiteSpace($acelerador) -or [string]::IsNullOrWhiteSpace($arquivo)) {
-        throw 'Informe o acelerador e o arquivo de vídeo.'
-    }
-    if (-not (Test-FFmpegInstalado -NaoInterativo:$Force)) {
-        if ($Force) { throw 'FFmpeg e FFprobe precisam estar disponíveis no PATH.' }
-        return
-    }
-
-    $p = Resolve-ParametrosComprimir -acelerador $acelerador -perfil $perfil -limiteStr $limite -container $container -codec $codec -resolution $resolution -metadata $Metadata
-    if ($null -eq $p) {
-        if ($Force) { throw 'Parâmetros de compressão inválidos.' }
-        return
-    }
-
-    $item = Resolve-ArquivoVideo $arquivo
-    if ($null -eq $item) {
-        if ($Force) { throw 'O arquivo de vídeo não foi encontrado ou é ambíguo.' }
-        return
-    }
+function Invoke-CompressaoVideo {
+    param([IO.FileInfo]$item, $p, [switch]$Force, [bool]$Notificar = $true)
 
     $sufixoSaida = $ClipSqueezeConfig.output.suffix
     if (-not $Force -and $sufixoSaida -and $item.BaseName -match [regex]::Escape($sufixoSaida) + '$') {
@@ -1260,9 +1364,7 @@ function Compress-Video {
         $destino = Resolve-DestinoCompressao -item $item -container $p.Container -AutorizarSobrescrita:$Force
     }
     catch {
-        if ($Force) { throw }
-        Write-Host "Não foi possível preparar a saída: $($_.Exception.Message)" -ForegroundColor Red
-        return
+        throw
     }
     if (-not $destino) { return }
 
@@ -1270,23 +1372,18 @@ function Compress-Video {
     $tags = if ($limparMetadados) { 'faixas' } else { 'nenhuma' }
     $metadados = Get-MetadadosVideo $item.FullName -tags $tags
     if (-not $metadados) {
-        if ($Force) { throw 'Não foi possível ler o vídeo com ffprobe.' }
-        Write-Host "Não foi possível ler o vídeo '$($item.FullName)' com ffprobe." -ForegroundColor Red
-        return
+        throw 'Não foi possível ler o vídeo com ffprobe.'
     }
     $duracao = $metadados.Duracao
 
     $bitrateAlvo = $null
     if ($p.LimiteBytes) {
         if (-not $duracao) {
-            if ($Force) { throw 'Duração inválida para calcular o bitrate.' }
-            Write-Host "Não foi possível determinar a duração do vídeo — necessário para calcular o limite de tamanho." -ForegroundColor Red
-            return
+            throw 'Duração inválida para calcular o bitrate.'
         }
         $bitrateAlvo = Get-BitrateAlvo -duracaoSegundos $duracao -limiteBytes $p.LimiteBytes
         if ($null -eq $bitrateAlvo) {
-            if ($Force) { throw 'Não foi possível calcular um bitrate válido.' }
-            return
+            throw 'Não foi possível calcular um bitrate válido.'
         }
     }
 
@@ -1313,19 +1410,20 @@ function Compress-Video {
         $ffmpegArgs = Build-FfmpegArgs -parametros $p -entrada $item.FullName -saida $temporario -progressFile $progressFile -bitrateAlvo $bitrateAlvo -argsMetadados $argsMetadados
         $linhaArgumentos = ConvertTo-WindowsArgumentLine $ffmpegArgs
         if ($linhaArgumentos.Length -gt 30000) { throw 'Os argumentos do FFmpeg ultrapassam o limite compatível com o Windows.' }
-        $proc = Start-Process -FilePath "ffmpeg" -ArgumentList $linhaArgumentos -NoNewWindow -PassThru `
+        $ffmpeg = Get-Command ffmpeg -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $proc = Start-Process -FilePath $ffmpeg.Path -ArgumentList $linhaArgumentos -NoNewWindow -PassThru `
             -RedirectStandardOutput $stdoutLog -RedirectStandardError $stderrLog -ErrorAction Stop
         $proc.Handle | Out-Null
         $tamanhoOriginal = $item.Length
         if (-not $exibirProgresso) { Write-Host "Comprimindo $($item.Name)..." }
-        Wait-Compressao -processo $proc -arquivoProgresso $progressFile -nome $item.Name -metadados $metadados
+        Wait-Compressao -processo $proc -arquivoProgresso $progressFile -nome $item.Name -metadados $metadados -parametros $p
 
         $saidaNome = Split-Path $saida -Leaf
 
         if ($proc.ExitCode -ne 0) {
             Write-Host "`nErro na compressão (código $($proc.ExitCode))." -ForegroundColor Red
 
-            $conteudoErro = Get-Content $stderrLog -Raw -ErrorAction SilentlyContinue
+            $conteudoErro = Read-ClipSqueezeLogTail $stderrLog
             $dica = Get-DicaErroConhecido -log $conteudoErro
             if ($dica) {
                 Write-Host $dica -ForegroundColor Yellow
@@ -1334,11 +1432,17 @@ function Compress-Video {
             $mensagemNotificacao = "${saidaNome}: falha na compressão."
             if ($ClipSqueezeConfig.logging.keepErrorLogs) {
                 $pastaLog = if ($ClipSqueezeConfig.logging.directory) { $ClipSqueezeConfig.logging.directory } else { $item.DirectoryName }
-                if (-not (Test-Path $pastaLog -PathType Container)) {
-                    New-Item -ItemType Directory -Path $pastaLog -Force -ErrorAction SilentlyContinue | Out-Null
-                }
-                $logErro = Join-Path $pastaLog "$($item.BaseName)_erro_compressao.log"
+                $logErro = $null
                 try {
+                    $provedorLog = $null
+                    $unidadeLog = $null
+                    $pastaLog = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pastaLog, [ref]$provedorLog, [ref]$unidadeLog)
+                    if ($provedorLog.Name -ne 'FileSystem') { throw 'A pasta de logs precisa estar no sistema de arquivos.' }
+                    Assert-ClipSqueezeOutputDirectory $pastaLog
+                    [void][IO.Directory]::CreateDirectory($pastaLog)
+                    Assert-ClipSqueezeOutputDirectory $pastaLog
+                    $logErro = Join-Path $pastaLog "$($item.BaseName)_erro_compressao.log"
+                    $null = Get-ClipSqueezeOutputFile $logErro
                     [IO.File]::Copy($stderrLog, $logErro, $false)
                     Write-Host "Log completo salvo em: $logErro" -ForegroundColor Yellow
                     $mensagemNotificacao = "${saidaNome}: falha na compressão. Veja o log em $logErro"
@@ -1348,16 +1452,18 @@ function Compress-Video {
                 }
             }
 
-            if ($ClipSqueezeConfig.notifications.enabled) {
+            if ($Notificar -and $ClipSqueezeConfig.notifications.enabled) {
                 Show-NotificacaoConclusao -titulo "ClipSqueeze — Erro" -mensagem $mensagemNotificacao -tipo "Error"
             }
-            if ($Force) { throw "FFmpeg falhou com código $($proc.ExitCode)." }
-            return
+            throw "FFmpeg falhou com código $($proc.ExitCode)."
         }
 
         $validacao = Test-ArquivoSaidaValido $temporario -container $p.Container -validarLimpeza:$limparMetadados
         if (-not $validacao.Valido) { throw "O FFmpeg gerou um vídeo inválido: $($validacao.Motivo)" }
         $tamanhoFinal = (Get-Item -LiteralPath $temporario).Length
+        if ($p.LimiteBytes -and $tamanhoFinal -gt $p.LimiteBytes) {
+            throw "A saída excedeu o limite de $($p.LimiteBytes) bytes ($tamanhoFinal bytes). O destino foi preservado."
+        }
         $reserva.Dispose()
         Assert-ClipSqueezeOutputDirectory $pastaSaida
         $destinoAtual = Get-ClipSqueezeOutputFile $saida
@@ -1393,13 +1499,13 @@ function Compress-Video {
         if ($p.Resolucao) { Write-Host "Resolução: $($p.Resolucao.ToUpper())" }
         if ($limparMetadados) { Write-Host 'Metadados: limpeza de tags verificada' }
 
-        if ($ClipSqueezeConfig.notifications.enabled) {
+        if ($Notificar -and $ClipSqueezeConfig.notifications.enabled) {
             Show-NotificacaoConclusao -titulo "ClipSqueeze — Concluído" -mensagem "${saidaNome}: $([math]::Round($tamanhoFinal / 1MB, 1)) MB (redução de $reducaoPct%)" -tipo "Info"
         }
+        return $saida
     }
     catch {
-        if ($Force) { throw }
-        Write-Host "Falha ao comprimir ou publicar o vídeo: $($_.Exception.Message)" -ForegroundColor Red
+        throw
     }
     finally {
         if ($proc) {
@@ -1421,6 +1527,121 @@ function Compress-Video {
         foreach ($arquivoTemporario in @($stdoutLog, $stderrLog, $progressFile)) {
             if ($arquivoTemporario) { Remove-Item -LiteralPath $arquivoTemporario -ErrorAction SilentlyContinue }
         }
+    }
+}
+
+function Resolve-FilaVideos {
+    param([string[]]$arquivos)
+
+    $entradas = [Collections.Generic.Dictionary[string,IO.FileInfo]]::new([StringComparer]::OrdinalIgnoreCase)
+    $extensoes = @('.mp4', '.mkv', '.mov', '.avi', '.webm', '.wmv', '.flv', '.m4v')
+    $sufixo = $ClipSqueezeConfig.output.suffix
+    foreach ($caminho in $arquivos) {
+        if ([string]::IsNullOrWhiteSpace($caminho)) { throw 'Informe um caminho de vídeo válido.' }
+        # Literal files take precedence, including filenames containing brackets.
+        if (Test-Path -LiteralPath $caminho -PathType Leaf) {
+            $candidatos = @(Get-Item -LiteralPath $caminho -ErrorAction Stop)
+        }
+        elseif ([Management.Automation.WildcardPattern]::ContainsWildcardCharacters($caminho) -and
+            ($caminho -match '[*?]' -or [IO.Path]::GetExtension($caminho))) {
+            $candidatos = @(Get-ChildItem -Path $caminho -File -ErrorAction Stop | Where-Object {
+                $_.Extension -in $extensoes -and (-not $sufixo -or -not $_.BaseName.EndsWith($sufixo, [StringComparison]::OrdinalIgnoreCase))
+            })
+        }
+        else {
+            $candidatos = @(Resolve-ArquivoVideo $caminho)
+        }
+        if (-not $candidatos.Count -or $null -eq $candidatos[0]) {
+            throw "O arquivo de vídeo não foi encontrado ou é ambíguo: $caminho"
+        }
+        foreach ($item in $candidatos) { $entradas[$item.FullName] = $item }
+    }
+    $entradas.Values | Sort-Object FullName
+}
+
+function Compress-Video {
+    [CmdletBinding(DefaultParameterSetName = 'Interativo')]
+    param(
+        [Parameter(Mandatory = $true, Position = 0, ParameterSetName = 'Interativo')]
+        [Parameter(Position = 0, ParameterSetName = 'Automatico')]
+        [string]$acelerador,
+        [Parameter(Mandatory = $true, Position = 1, ParameterSetName = 'Interativo')]
+        [Parameter(Position = 1, ParameterSetName = 'Automatico')]
+        [string[]]$arquivo,
+        [Parameter(Position = 2)][string]$perfil,
+        [Parameter(Position = 3)][string]$limite,
+        [string]$container,
+        [string]$codec,
+        [string]$resolution,
+        [ValidateSet('clean', 'preserve')][string]$Metadata,
+        [Parameter(Mandatory = $true, ParameterSetName = 'Automatico')][switch]$Force,
+        [switch]$StopOnError,
+        [switch]$PassThru
+    )
+
+    if ([string]::IsNullOrWhiteSpace($acelerador) -or -not $arquivo) {
+        throw 'Informe o acelerador e o arquivo de vídeo.'
+    }
+    try {
+        if (-not (Test-FFmpegInstalado -NaoInterativo:$Force)) { throw 'FFmpeg e FFprobe precisam estar disponíveis no PATH.' }
+        $p = Resolve-ParametrosComprimir -acelerador $acelerador -perfil $perfil -limiteStr $limite -container $container -codec $codec -resolution $resolution -metadata $Metadata
+        if (-not $p) { throw 'Parâmetros de compressão inválidos.' }
+        $fila = @(Resolve-FilaVideos $arquivo)
+        $entradas = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        $destinos = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+        foreach ($item in $fila) { $null = $entradas.Add($item.FullName) }
+        foreach ($item in $fila) {
+            $destino = Resolve-DestinoCompressao -item $item -container $p.Container -Planejar
+            if ($entradas.Contains($destino.Caminho) -or -not $destinos.Add($destino.Caminho)) {
+                throw "Conflito entre entradas ou destinos do lote: $($destino.Caminho)"
+            }
+        }
+    }
+    catch {
+        if ($Force) { throw }
+        Write-Error -Message $_.Exception.Message
+        return
+    }
+
+    $falhas = 0
+    $ultimoErro = $null
+    $concluidos = 0
+    $ignorados = 0
+    $indice = 0
+    foreach ($item in $fila) {
+        $indice++
+        if ($fila.Count -gt 1) { Write-Host "Vídeo $indice de $($fila.Count): $($item.Name)" }
+        $cronometro = [Diagnostics.Stopwatch]::StartNew()
+        $resultado = [PSCustomObject]@{ Entrada = $item.FullName; Saida = $null; Status = 'Ignorado'; Tempo = $null; Erro = $null }
+        try {
+            $resultado.Saida = Invoke-CompressaoVideo -item $item -p $p -Force:$Force -Notificar:($fila.Count -eq 1)
+            if ($resultado.Saida) {
+                $resultado.Status = 'Concluido'
+                $concluidos++
+            }
+            else { $ignorados++ }
+        }
+        catch {
+            $resultado.Status = 'Falhou'
+            $resultado.Erro = $_.Exception.Message
+            $ultimoErro = $resultado.Erro
+            $falhas++
+            Write-Host "Falha em '$($item.Name)': $($resultado.Erro)" -ForegroundColor Red
+        }
+        finally {
+            $cronometro.Stop()
+            $resultado.Tempo = $cronometro.Elapsed
+        }
+        if ($PassThru) { $resultado }
+        if ($StopOnError -and $resultado.Status -eq 'Falhou') { break }
+    }
+    if ($fila.Count -gt 1) {
+        Write-Host "Lote finalizado. Concluídos $concluidos, ignorados $ignorados, falhas $falhas, pendentes $($fila.Count - $indice)."
+    }
+    if ($falhas -gt 0) {
+        $mensagem = "$falhas vídeo(s) falharam na compressão. $ultimoErro"
+        if ($Force -or $StopOnError) { throw $mensagem }
+        Write-Error -Message $mensagem
     }
 }
 

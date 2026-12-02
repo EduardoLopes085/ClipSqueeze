@@ -37,6 +37,7 @@ That's all you need to know to use it.
 - [Installation](#-installation)
 - [Updating and uninstalling](#updating-and-uninstalling)
 - [Usage](#-usage)
+- [Batch processing](#batch-processing)
 - [Configuration](#configuration)
 - [Compression profiles](#️-compression-profiles)
 - [Size limit](#-size-limit)
@@ -147,6 +148,8 @@ Compress-Video <accelerator> <file> [profile] [limit] [-codec <codec>] [-contain
 | `-resolution` | ❌ | `hd`, `fhd`, `qhd`, `4k` | Accelerator's default scaling |
 | `-Metadata` | ❌ | `clean` or `preserve` | `clean` |
 | `-Force` | ❌ | Allows overwriting and recompression without prompting | Off |
+| `-StopOnError` | ❌ | Stops the queue at the first failure | Off |
+| `-PassThru` | ❌ | Returns a result object for each file | Off |
 
 Each resolution preset sets the longer side in pixels for both landscape and portrait video. The defaults are 1280 for `hd`, 1920 for `fhd`, 2560 for `qhd`, and 3840 for `4k`. An explicit preset can upscale the image, and the output dimensions are adjusted to even numbers.
 
@@ -174,6 +177,21 @@ Notice you don't need to type the file extension — if `meeting_recording.mp4` 
 To use `-Force` in automation, supply the accelerator and input file, and ensure `ffmpeg` and `ffprobe` are on your `PATH`. The output still passes path and integrity checks before replacing an existing file.
 
 Failures in `-Force` mode raise exceptions. Handle them with `try/catch` in scripts. An unhandled exception under `powershell.exe -File` or `pwsh -File` exits the process with a failure code.
+
+## Batch processing
+
+Supply a wildcard or a list of paths to process videos in a sequential queue.
+
+```powershell
+Compress-Video cpu ".\recordings\*.mp4" balanced 40mb -Force
+Compress-Video nvidia @("meeting.mp4", "presentation.mkv") -resolution hd -PassThru
+```
+
+The list is resolved before encoding, sorted by path, and deduplicated. Wildcards select supported video extensions and exclude files ending in the configured output suffix. An existing literal path takes priority over wildcard interpretation. Searches stay within the specified directory.
+
+An unmatched pattern or conflicting output paths stops the operation before encoding begins. The size limit applies to each video. File failures allow the queue to continue, while `-StopOnError` stops at the first error. Declining a confirmation marks the item as skipped.
+
+`-PassThru` returns `Entrada` (input), `Saida` (output), `Status`, `Tempo` (elapsed time), and `Erro` (error) for each processed item. Status values are `Concluido`, `Ignorado`, and `Falhou`. A queue with failures reports an error at the end, or throws with `-Force` or `-StopOnError`. In automation, collect results as they arrive through the pipeline. The queue stays in memory during execution.
 
 ## Configuration
 
@@ -228,7 +246,7 @@ flowchart TD
     G --> H["A single encode<br/>at that target bitrate"]
 ```
 
-The command interprets `mb` as decimal megabytes, with 1 MB equal to 1,000,000 bytes. The final file can exceed the limit even with the margin because its size depends on encoder behavior, container overhead, and metadata.
+The command interprets `mb` as decimal megabytes, with 1 MB equal to 1,000,000 bytes. If encoding exceeds the limit despite the safety margin, the operation fails, removes the temporary output, and preserves any existing destination. There is no automatic second encode.
 
 ---
 
@@ -250,6 +268,8 @@ With the default configuration, the command creates `meeting_recording_comprimid
 - **Output file already exists** → by default, the script asks before overwriting. The temporary output must pass `ffprobe` validation before it is published to the destination.
 - **Unfeasible size limit** → if the given limit is too small for the video's duration, the script refuses the compression instead of producing an unusable file.
 
+Compression uses the first video stream that is not cover art and the first audio stream, when present. Subtitles and data streams are not copied. Probing has a 30-second timeout and a limit of 1 MB of JSON characters. FFmpeg and FFprobe use a [protocol whitelist](https://ffmpeg.org/ffmpeg-protocols.html#Protocol-Options) restricted to `file`, preventing media from opening nested HTTP, TCP, or other protocol URLs.
+
 ---
 
 ## 🐛 Technical challenges solved
@@ -258,7 +278,7 @@ A few bugs that came up during development and are worth documenting, because th
 
 - **Locale-sensitive parsing**: on systems set to `pt-BR`, `[double]::TryParse("33.003000")` reads the dot as a thousands separator instead of a decimal point — turning 33 seconds into ~33 million. Fixed by forcing `CultureInfo.InvariantCulture` on every numeric conversion coming from `ffprobe`/`ffmpeg`.
 - **False-positive error**: `Start-Process -PassThru` in PowerShell can return `.ExitCode = $null` even after a successful run, if the process handle isn't accessed right after `Start-Process`. Fixed by explicitly accessing `$proc.Handle`.
-- **Unstable progress across FFmpeg builds**: not every build reports `out_time_ms` consistently. The fix was to calculate progress from the `frame=` counter (always present) divided by the expected total frame count (duration × fps), instead of relying on timestamps.
+- **Unstable progress across FFmpeg builds**: the reader accepts complete records only, uses `out_time_us` with video stream duration, and falls back to frame counts when needed. The percentage retains its decimal precision and reaches 100% only after FFmpeg exits successfully. Remaining time uses smoothed observed progress.
 - **Incorrect duration metadata on trimmed clips**: videos trimmed by recording tools (e.g. Radeon ReLive) sometimes keep the duration metadata from the original recording, not the trimmed clip — silently inflating the denominator in the progress calculation.
 
 ---
@@ -286,7 +306,7 @@ A few bugs that came up during development and are worth documenting, because th
 - [ ] Publish as a proper PowerShell module (`.psd1`) on the PowerShell Gallery
 - [x] `-Force` flag for non-interactive compression
 - [ ] Compress a specific segment of the video (trim by start/end time)
-- [ ] Batch support — process multiple files via wildcard in a sequential queue
+- [x] Batch processing with wildcards and a sequential queue
 
 ---
 

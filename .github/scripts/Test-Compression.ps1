@@ -28,6 +28,27 @@ try {
         }
     } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $fixture.FullName 'config.json') -Encoding Ascii
     . $scriptPath
+    & {
+        $panel = @{ Acelerador = 'cpu'; Perfil = 'fast'; Container = 'mp4'; LimiteTexto = '40mb'; Resolucao = 'hd' }
+        $lines = @(Get-LinhasPainelCompressao $panel 'video.mp4' 50 '00:00:10' '00:00:10' '2x')
+        $text = $lines -join "`n"
+        if ($text -notmatch '\[#{20}-{20}\] 50%' -or $text -notmatch 'video.mp4' -or
+            $text -notmatch '40mb' -or $text -notmatch 'hevc' -or $text -notmatch 'HD' -or $text -notmatch '2x') {
+            throw 'The progress panel lost its bar or compression details.'
+        }
+        $state = @{ Topo = 0; Largura = 80; Altura = 25; Linhas = @('previous') }
+        $attempts = [pscustomobject]@{ Count = 0 }
+        function Show-PainelCompressao {
+            param($linhas, $estado)
+            $attempts.Count++
+            if ($attempts.Count -eq 1) { throw 'Simulated console resize.' }
+            $estado.Linhas = $linhas
+        }
+        Update-PainelCompressao $lines $state
+        if ($state.Largura -ne 0 -or $state.Linhas.Count -ne 0) { throw 'A failed draw did not invalidate the panel cache.' }
+        Update-PainelCompressao $lines $state
+        if ($attempts.Count -ne 2 -or $state.Linhas.Count -ne $lines.Count) { throw 'The panel did not recover after a resize.' }
+    }
     $loadedConfig = Get-ClipSqueezeConfig $configFile
     if ($loadedConfig.metadata.mode -ne 'preserve' -or $loadedConfig.output.suffix -ne '_custom') {
         throw 'Configuration in a path with brackets was ignored.'
@@ -69,10 +90,69 @@ try {
     }
 
     $progressPath = Join-Path $fixture.FullName 'progress.txt'
-    [IO.File]::WriteAllText($progressPath, ("frame=1`n" * 1000) + "frame=120`nout_time_us=5000000`nspeed=1.5x`nframe=999")
+    [IO.File]::WriteAllText($progressPath, ("frame=1`nprogress=continue`n" * 1000) + "frame=120`nout_time_us=5000000`nspeed=1.5x`nprogress=continue`nframe=999`nout_time_us=9000000`nspeed=9x`nprogress=cont")
     $progress = Read-FfmpegProgress $progressPath
     if ($progress['frame'] -ne '120' -or $progress['out_time_us'] -ne '5000000' -or $progress['speed'] -ne '1.5x') {
         throw 'The progress reader lost complete records or used an incomplete line.'
+    }
+    [IO.File]::WriteAllText($progressPath, "frame=999`nout_time_us=9000000`nspeed=9x`n")
+    if ((Read-FfmpegProgress $progressPath).Count) { throw 'An uncommitted progress record was accepted.' }
+    $timingMetadata = [pscustomobject]@{ Duracao = 120; DuracaoVideo = 100; Fps = 24; NumeroFrames = 2400 }
+    $timingState = @{ Fracao = 0.0; Taxa = 0.0; AmostraTempo = 0.0; AmostraFracao = 0.0 }
+    $timing = Get-EstadoProgresso @{ out_time_us = '25000000'; frame = '100'; speed = '2.5x' } $timingMetadata 10 $timingState
+    if ($timing.Percentual -ne 25 -or $timing.Restante -ne '00:00:30' -or $timing.Velocidade -ne '2.5x') {
+        throw 'Progress and ETA did not follow actual elapsed time and video timestamps.'
+    }
+    $timing = Get-EstadoProgresso @{} $timingMetadata 11 $timingState
+    if ($timing.Percentual -ne 25) { throw 'Missing progress made the bar move backwards.' }
+    $timing = Get-EstadoProgresso @{ out_time_us = '200000000' } $timingMetadata 20 $timingState
+    if ($timing.Percentual -ge 100 -or $timing.Restante -ne '00:00:00') { throw 'Progress reached 100 before process completion.' }
+    $timingState = @{ Fracao = 0.0; Taxa = 0.0; AmostraTempo = 0.0; AmostraFracao = 0.0 }
+    $timing = Get-EstadoProgresso @{ frame = '600' } $timingMetadata 10 $timingState
+    if ($timing.Percentual -ne 25) { throw 'Frame count fallback failed.' }
+    $timing = Get-EstadoProgresso @{ out_time_us = '10000000' } $timingMetadata 11 $timingState
+    if ($timing.Percentual -ne 25) { throw 'An older timestamp made the bar move backwards.' }
+    $timingState = @{ Fracao = 0.0; Taxa = 0.0; AmostraTempo = 0.0; AmostraFracao = 0.0 }
+    $timing = Get-EstadoProgresso @{ out_time_us = '1000000' } $timingMetadata 1000 $timingState
+    if ($timing.Restante -ne '27:30:00') { throw 'ETA wrapped after 24 hours.' }
+    & {
+        function Invoke-FfprobeJson {
+            [pscustomobject]@{ format = [pscustomobject]@{ duration = '120' }; streams = @(
+                [pscustomobject]@{ codec_type = 'video'; duration = '100'; avg_frame_rate = '24/1'; nb_frames = '2400' }
+            ) }
+        }
+        $timing = Get-MetadadosVideo $inputPath
+        if ($timing.Duracao -ne 120 -or $timing.DuracaoVideo -ne 100 -or $timing.NumeroFrames -ne 2400) {
+            throw 'Video progress duration and size budget duration were not kept separate.'
+        }
+    }
+    & ffmpeg -nostdin -hide_banner -loglevel error -i $inputPath -an -c:v copy -progress $progressPath -f null -
+    if ($LASTEXITCODE -or (Read-FfmpegProgress $progressPath)['progress'] -ne 'end') { throw 'Real FFmpeg progress could not be parsed.' }
+    & {
+        $draws = [Collections.Generic.List[string]]::new()
+        function Update-PainelCompressao {
+            param($linhas, $estado)
+            $draws.Add(($linhas -join "`n"))
+        }
+        [IO.File]::WriteAllText($progressPath, '')
+        $process = Start-Process ffmpeg -NoNewWindow -PassThru -ArgumentList @(
+            '-nostdin', '-hide_banner', '-loglevel', 'error', '-re', '-i', "`"$inputPath`"",
+            '-an', '-c:v', 'copy', '-progress', "`"$progressPath`"", '-f', 'null', '-'
+        )
+        try {
+            $null = $process.Handle
+            $panel = @{ Acelerador = 'cpu'; Perfil = 'fast'; Container = 'mp4' }
+            Wait-Compressao $process $progressPath 'video.mp4' (Get-MetadadosVideo $inputPath) $panel
+            if ($process.ExitCode -ne 0 -or $draws.Count -lt 3 -or
+                -not ($draws | Where-Object { $_ -match '\[#+-+\] (?:[1-9][0-9]?)(?:[.,][0-9]+)?%' }) -or
+                $draws[$draws.Count - 1] -notmatch '\[#+\] 100%') {
+                throw 'The live FFmpeg panel did not display intermediate progress and successful completion.'
+            }
+        }
+        finally {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
     }
 
     $cases = @(
@@ -132,7 +212,13 @@ try {
         }
         & $originalLookup $Path
     }
-    comprimir cpu $inputPath fast -resolution hd
+    try {
+        comprimir cpu $inputPath fast -resolution hd -ErrorAction Stop
+        throw 'A late destination collision was accepted.'
+    }
+    catch {
+        if ($_.Exception.Message -notlike '*Move*') { throw }
+    }
     if ([IO.File]::ReadAllText($lateTarget) -ne 'keep this file') {
         throw 'Compression overwrote a file created after the first destination check.'
     }
